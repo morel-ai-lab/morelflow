@@ -1,0 +1,42 @@
+[workspace]
+members = ["crates/morel-flow-infer"]
+resolver = "2"
+
+[package]
+name = "morel-flow"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "MoreLFlow: hand-written, ROCm-first high-performance operators in Rust. No Triton, no delegated vendor kernels for core ops."
+homepage = "https://morel.run"
+repository = "https://github.com/morel-ai-lab/morel-flow"
+keywords = ["rocm", "hip", "gpu", "kernels", "llm"]
+categories = ["science", "hardware-support"]
+
+# Zero Rust dependencies on purpose: the hot path is hand-written HIP kernels
+# (kernels/hip/) driven through a thin Rust FFI layer. Nothing in the operator
+# path may silently delegate to rocBLAS / MIOpen / ATen / Triton.
+[dependencies]
+
+[features]
+default = ["cpu"]
+# CPU reference implementations: correctness oracle for every GPU kernel.
+cpu = []
+# ROCm backend: compiles kernels/hip/*.hip with hipcc at build time and links
+# libamdhip64. Requires a ROCm install (hipcc on PATH or ROCM_PATH set) and an
+# AMD GPU to run. Enabling it without hipcc is a hard build error, never a
+# silent CPU fallback.
+rocm = []
+
+[profile.release]
+# CPU SIMD paths use runtime feature detection (AVX2+FMA / AVX512 /
+# AVX512-BF16) with scalar fallback, so no target-cpu is baked in.
+# For a known machine, `RUSTFLAGS="-C target-cpu=native" cargo build
+# --release` additionally lets the compiler auto-vectorize the
+# generic loops; see docs/BENCHMARK.md CPU section for measured gain.
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+# Keep panics unwind so FFI callers can catch them; kernel launches never panic.
+panic = "unwind"
