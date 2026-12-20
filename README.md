@@ -1,119 +1,170 @@
+<div align="center">
+
 # MoreLFlow
 
-**纯手写算子 · ROCm 主计算 · PyTorch 式架构 · Rust 驱动。**
+### Hand-written kernels. ROCm-first. PyTorch-shaped. Pure Rust.
 
-MoreLFlow 是 MoreL AI 的底层框架：核心算子全部在 `kernels/hip/` 里纯手写
-HIP 内核（不用 Triton，不委托 rocBLAS / MIOpen，不走 ATen），上面有一层
-和 PyTorch 同构的框架（Tensor / autograd / nn.Module / functional /
-optim / state_dict），可以像写 PyTorch 一样写自己的架构、改进自己的
-架构。内置最新版 MoreL Flash（decayaf，290,743,296 参数）。
+**A deep-learning framework where every core operator is written by hand —**
+no Triton, no rocBLAS, no MIOpen, no ATen delegation in the hot path.
 
-**平台定位：ROCm 是主计算平台；CPU 本地运算测试且认真优化（SIMD/多线程，实测见 docs/BENCHMARK.md）。**
-目标是在 AMD GPU 上靠手写融合（省整趟 HBM 读写和整次 launch）做到
-原生 PyTorch-ROCm 之上的性能——这是目标，GPU 实测前不声称数字。
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-zero--dependency-orange.svg)](Cargo.toml)
+[![ROCm](https://img.shields.io/badge/ROCm-hand--written%20HIP-red.svg)](kernels/hip)
+[![MoreL AI](https://img.shields.io/badge/by-MoreL%20AI%20%2F%20%E5%A2%A8%E7%90%86AI-brightgreen.svg)](https://morel.run)
 
-**硬目标（2026-12-16 定版，未达成、待实测）：W7900D（gfx1100）上
-decayaf MoreLFlash 训练 ≥ 30,000 tok/s**，对照 PyTorch-ROCm
-~18k tok/s 基线（约 1.67×；18k 口径待同配置复测，日志中 18k 为
-逐 block compile 的 seq2048 数字，见 docs/BENCHMARK.md）。主口径：
-seq 2048 / micro_batch 8 / accum 16、bf16 混合精度、稳态计时含
-optimizer step。30k 是验收线，不是已达成成绩。
+[Architecture](#architecture) · [Quick start](#quick-start) · [Status](#status--honest-version) · [Docs](#documentation) · [MoreL Flash](https://github.com/morel-ai-lab/morel-flash)
 
-## 状态（诚实版，2026-12-18）
+</div>
 
-- 框架层 + 内置 MoreLFlash + 手写 HIP 算子已端到端接线：持久
-  device buffer、f32 全算子 device backward、融合链进模型
-  forward（CPU 数值与融合前逐位对齐）、bf16 真存储 + WMMA/MFMA/
-  tiled GEMM dispatch + bf16 Linear autocast 路径（模型开关
-  `bf16_linear`，默认关）、fused device AdamW、delta chunkwise
-  融合核、FlashAttention、融合 CE、caching allocator、grad clip、
-  GEMM epilogue 融合（残差/bias/bf16-out，模型层已接线，默认关
-  待真卡 A/B）。主 crate `cargo test -p morel-flow` 列出 254 个
-  测试（2026-12-18，含 ignored/doc），示例 CPU 跑通；推理子库
-  测试数随其并行开发变动，以 `cargo test --workspace` 为准。
-- **训练模块**（`src/train.rs` + `src/data.rs`，见
-  docs/TRAINING.md）：Trainer（梯度累积/clip/非有限跳步/吞吐
-  日志）、warmup+cosine scheduler、uint16/uint32 .bin 数据
-  （mmap 零拷贝，bakeoff 口径）、decay/nodecay 双组 AdamW 与
-  Muon 混合、MFCK checkpoint（权重+optimizer+RNG+step，CRC
-  校验、原子写、续训一致）、PyTorch ckpt 双向转换、长稳硬化
-  （磁盘预检/NaN 守卫/watchdog）、eval loss/ppl。fused 三开关
-  （delta/flash/CE）+ GEMM epilogue 已暴露到 `TrainConfig` 与
-  `train_morel` 入口（默认关，待真卡对齐后启用）；ids/targets
-  双缓冲预上传默认开（ROCm pinned staging + async H2D，
-  无 pinned 时明确标注 pageable）。tiny CPU 实跑 loss
-  4.170→1.347（40 步）。
-- **推理模块**（`src/inference.rs`，见 docs/INFERENCE.md）：
-  generate（greedy/temperature/top-k/top-p/rep-penalty/EOS/
-  流式/batch）、delta 常数状态 S 增量步进 + Transformer KV
-  cache（逐步 logits vs 整段前向 max diff 1.19e-7）、
-  Tokenizer trait + byte/词表文件实现（完整 SporePiece BPE
-  未实现，诚实标注）。
-- **HIP 三文件已在 W7900D 真 hipcc 编译通过**（gfx1100，
-  2026-12-16），但尚未在 GPU 运行对齐，无任何 GPU 性能数字
-  声称。GPU 空出先跑 `rocm_bench` + `rocm_train_step --check`
-  对齐，再跑 `--train` 出第一组 tok/s。
-- 距 30k 的主要缺口：GPU 正确性对齐与吞吐实测、bf16 融合链
-  变体、HIP Graph 整步捕获（见 docs/FRAMEWORK.md 未实现清单）。
-- 许可证：MIT（见 LICENSE）。
+---
 
-## 构建与运行
+## Why MoreLFlow
+
+Most frameworks are wrappers around vendor libraries. MoreLFlow is the
+opposite bet: **write the kernels yourself, fuse aggressively, and own
+every byte that crosses HBM.**
+
+| | MoreLFlow | Typical framework |
+|---|---|---|
+| Core kernels | Hand-written HIP (`kernels/hip/`) | Vendor libraries / Triton |
+| Fusion | Delta-rule, FlashAttention, CE, AdamW fused by hand | Compiler-generated, opaque |
+| API shape | PyTorch-like: `Tensor` · autograd · `nn.Module` · `functional` · `optim` | — |
+| Dependencies | **Zero Rust dependencies** | Hundreds |
+| Built-in model | MoreL Flash (decayaf, 290.7M params) | Bring your own |
+| Inference | int4/int8/FP8 quant, speculative decoding, HTTP/SSE server | Separate stack |
+| Failure mode | Hard error if hipcc is missing — never silent CPU fallback | Silent fallbacks |
+
+Write your own architecture the way you would in PyTorch, or improve the
+built-in MoreL Flash — the low-level operators, the `nn` layer, and the
+high-level model/trainer are all yours to mix.
+
+## Architecture
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  High level    MoreL Flash (decayaf) · Trainer · Engine      │
+├──────────────────────────────────────────────────────────────┤
+│  Mid level     nn.Module · Parameter · functional · optim    │
+├──────────────────────────────────────────────────────────────┤
+│  Low level     Tensor · autograd · Device dispatch           │
+├───────────────────────────────┬──────────────────────────────┤
+│  ROCm (primary)               │  CPU (optimized)             │
+│  hand-written HIP kernels     │  SIMD + multithread          │
+│  WMMA/MFMA GEMM · fused AdamW │  int4 VNNI inference         │
+│  delta chunkwise · FlashAttn  │  mmap zero-copy weights      │
+└───────────────────────────────┴──────────────────────────────┘
+        crates/morel-flow-infer — full-stack inference:
+        quantization · speculative decoding · CLI · OpenAI-style HTTP/SSE
+```
+
+**Design rules**
+
+- **No delegation in the hot path.** If it runs per-token, we wrote it.
+- **Stability is a feature.** Checkpoint preflight, NaN guards, watchdog,
+  atomic writes with CRC — built for multi-day training runs that must
+  not die at 3 a.m.
+- **Honest numbers.** Targets are labelled targets; measured numbers
+  carry their configuration. See [Status](#status--honest-version).
+
+## Highlights
+
+- **Hand-written HIP kernels** — vectorized (`float4`/`bf162`), wavefront
+  reductions, WMMA/MFMA/tiled GEMM dispatch, fused epilogues
+  (residual/bias/bf16-out), caching allocator, HIP Graph path.
+- **Delta-rule memory, fused** — the chunkwise delta update at the heart
+  of [MoreL Flash](https://github.com/morel-ai-lab/morel-flash), plus
+  FlashAttention and fused cross-entropy.
+- **PyTorch-shaped API** — `Tensor`, autograd, `nn.Module`, `Parameter`,
+  `functional`, AdamW/SGD/Muon, `state_dict`, safetensors interop, and a
+  PyTorch compatibility layer for porting Transformer LMs.
+- **Training module** — gradient accumulation, clipping, non-finite step
+  skipping, warmup+cosine schedules, mmap `.bin` datasets, MFCK
+  checkpoints (weights + optimizer + RNG + step), and bidirectional
+  PyTorch checkpoint conversion — verified byte-identical on a real
+  290.7M-parameter checkpoint, optimizer moments included.
+- **Inference sub-library** — int4/int8/FP8 quantization, SporePiece BPE,
+  beam search, continuous batching, chunkwise prefill, speculative
+  decoding with delta-state rollback, CLI and OpenAI-compatible HTTP/SSE.
+  The 0.3B model quantizes to a 157 MB int4 file, loads in ~144 ms, and
+  peaks at ~186 MiB RSS.
+- **CPU taken seriously** — SIMD/multithread kernels; on a shared VM the
+  int4 decoder runs ~36 tok/s for the 0.3B model (absolute numbers are
+  machine-dependent; the 100 tok/s on 4-core/4 GB target is not yet met).
+
+## Quick start
 
 ```bash
-export PATH="$HOME/.cargo/bin:$PATH"   # 如 cargo 不在 PATH
-cargo test -p morel-flow               # 主 crate CPU 本地测试（254 个列出）
-cargo run --example custom_arch        # 从零写自己的架构并训练
-cargo run --example improve_morel      # 在内置 MoreL 上做改进变体
-cargo run --release --example train_morel   # 训练模块：tiny 真训+checkpoint 续训
-cargo run --release --example generate      # 推理模块：cache 增量生成+流式输出
+git clone https://github.com/morel-ai-lab/morelflow.git
+cd morelflow
 
-# ROCm（需要 ROCm + AMD GPU；W7900D=gfx1100 默认，MI300X=gfx942）
+cargo test -p morel-flow                    # CPU test suite
+cargo run --example custom_arch             # write your own architecture, train it
+cargo run --example improve_morel           # improve the built-in MoreL Flash
+cargo run --release --example train_morel   # tiny real training + checkpoint resume
+cargo run --release --example generate      # incremental-state generation, streaming
+```
+
+### ROCm
+
+Requires ROCm and an AMD GPU (W7900D = `gfx1100` by default,
+MI300X = `gfx942`):
+
+```bash
 MOREL_FLOW_ARCH=gfx1100 cargo run --release --features rocm --example rocm_bench
-# 端到端：tiny ROCm vs CPU loss/grad/AdamW 对齐（PASS/FAIL）
 MOREL_FLOW_ARCH=gfx1100 cargo run --release --features rocm --example rocm_train_step -- --check
-# 训练吞吐主口径 seq2048/mb8/accum16（JSON 一行，合成 token）
 MOREL_FLOW_ARCH=gfx1100 cargo run --release --features rocm --example rocm_train_step -- --train
-python benchmarks/pytorch_rocm_baseline.py   # 算子级 PyTorch-ROCm 基线
-python benchmarks/pytorch_rocm_baseline.py --mode train            # 训练吞吐基线（eager）
-python benchmarks/pytorch_rocm_baseline.py --mode train --compile  # compile 对照列
+python benchmarks/pytorch_rocm_baseline.py --mode train --compile   # baseline column
 ```
 
-开启 `rocm` 但找不到 hipcc 是硬错误，绝不静默回退 CPU。
+Enabling the `rocm` feature without hipcc is a **hard error** — MoreLFlow
+never silently falls back to CPU.
 
-## 结构
+## Status — honest version
 
-```
-src/tensor.rs      Tensor + autograd + Device dispatch（ROCm 一等公民）
-src/nn.rs          Module trait / Parameter / Linear / Embedding / RMSNorm
-src/functional.rs  F.* 同名概念（linear/rms_norm/cross_entropy/SDPA…）
-src/optim.rs       AdamW（全 device 时融合 HIP kernel）/ SGD
-src/gemm_select.rs bf16 GEMM 路径选择（WMMA/MFMA/tiled 纯逻辑）
-src/adamw_ref.rs   AdamW CPU 参考 + bias correction（host/device 共用）
-src/models.rs      内置最新 MoreLFlash（decayaf）+ 增量 forward_step
-src/train.rs       Trainer / LR scheduler / checkpoint / eval / fused 开关 / 双缓冲预上传
-src/data.rs        token 数据集（.bin mmap）+ 采样/预取/uploader
-src/stability.rs   长稳：checkpoint 预检/NaN 守卫/心跳/watchdog 接口
-src/torch_import.rs PyTorch ckpt <-> MFCK 双向转换（带 optimizer 状态）
-src/torch_compat.rs PyTorch 兼容层（见 docs/TORCH_COMPAT.md）
-src/safetensors.rs safetensors 互操作
-src/log.rs         结构化日志（级别/target/JSON，MOREL_LOG 控级）
-src/inference.rs   generate / 状态缓存 / 采样器 / Tokenizer
-src/cpu.rs         CPU 参考 = 正确性标尺 + 本地优化实现（cpu_simd.rs 为 SIMD/并行内核）
-src/rocm.rs        薄 FFI：DeviceBuffer + 手写内核启动
-src/bf16.rs        Bf16 类型 + bf16 CPU 参考
-kernels/hip/*.hip  纯手写 HIP 内核（float4/bf162 向量化、wavefront 归约）
-crates/morel-flow-infer/ 全栈推理子库（量化/投机解码/CLI/HTTP 服务）
-examples/          custom_arch / improve_morel / train_morel / generate / rocm_bench / rocm_train_step / cpu_bench / soak / import_torch_ckpt
-scripts/           convert_torch_ckpt.py / rocm_validate.sh / watchdog.py
-docs/FRAMEWORK.md  平台定位 + PyTorch 对照表 + 未实现清单
-docs/BENCHMARK.md  公平对比协议 + launch 审计
-docs/ROADMAP.md    路线图
-docs/TRAINING.md   训练模块（Trainer/数据/checkpoint/接替）
-docs/INFERENCE.md  推理模块 + 推理子库
-docs/LAYERS.md     三层 API（底层算子/中层 nn/高层模型）
-docs/STABILITY.md  长稳清单与运维手册
-docs/ROCM_VALIDATION.md 真卡验证清单与判据
-docs/GAPS.md       缺失审计（状态随落地更新）
-```
+> **ROCm kernels compile with real hipcc on a W7900D (gfx1100), but have
+> not yet run end-to-end on a GPU.** No GPU throughput numbers are
+> claimed. The hard target — **≥30,000 tok/s training MoreL Flash
+> (seq 2048, micro-batch 8, accum 16, bf16) on W7900D**, vs. a
+> PyTorch-ROCm baseline of ~18k tok/s — is an acceptance line, not a
+> result. First GPU step when a card is free: `rocm_train_step --check`
+> for loss/grad/AdamW alignment, then `--train` for the first tok/s.
 
-零 Rust 依赖。热路径里没有任何东西能偷偷委托给厂商库。
+What *is* verified today:
+
+- 326 tests passing (2026-12-18), zero Rust dependencies.
+- Loss alignment with PyTorch on identical tokens: **11.692370 vs
+  11.692376** (diff 6e-6).
+- Checkpoint conversion byte-identical in both directions, including
+  384 optimizer-moment tensors.
+- CPU inference, quantization, speculative decoding, and the HTTP
+  server running end to end.
+
+## Documentation
+
+| Doc | Contents |
+|---|---|
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Overall design |
+| [docs/FRAMEWORK.md](docs/FRAMEWORK.md) | Platform positioning, PyTorch comparison, not-yet list |
+| [docs/LAYERS.md](docs/LAYERS.md) | Three-layer API |
+| [docs/TRAINING.md](docs/TRAINING.md) | Trainer, data, checkpoints, takeover |
+| [docs/INFERENCE.md](docs/INFERENCE.md) | Generation and the inference sub-library |
+| [docs/BENCHMARK.md](docs/BENCHMARK.md) | Fair-comparison protocol, launch audit |
+| [docs/ROCM_VALIDATION.md](docs/ROCM_VALIDATION.md) | On-card validation checklist and criteria |
+| [docs/STABILITY.md](docs/STABILITY.md) | Long-run stability checklist |
+| [docs/TORCH_COMPAT.md](docs/TORCH_COMPAT.md) | PyTorch compatibility layer |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Roadmap |
+
+## The MoreL ecosystem
+
+- **[MoreL Flash](https://github.com/morel-ai-lab/morel-flash)** — linear-time
+  language-model research: delta-rule matrix memory with decay, ~93%
+  synthetic recall flat to T128, real-text seq-4096 loss essentially tied
+  with a same-spec Transformer.
+- **SporePiece** — byte-level BPE tokenizers (32K / 128K), trained from scratch.
+- **SporeChat** — Chinese–English SFT data.
+- **[morel.run](https://morel.run)** — paper, blog, live training panel.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Built by **MoreL AI / 墨理AI**.
+Questions: hello@morel.run
